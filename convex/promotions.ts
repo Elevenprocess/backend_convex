@@ -462,7 +462,8 @@ export const stats = query({
       if (calls.some((c) => ANSWERED_RESULTS.has(c.result) || CALLBACK_RESULTS.has(c.result))) block.joints++;
       const rdvs = await ctx.db.query("rdv").withIndex("by_lead", (q) => q.eq("leadId", lead._id)).collect();
       for (const r of rdvs) {
-        if (r.deletedAt !== undefined) continue;
+        // Un RDV annulé n'est pas un RDV de la promo.
+        if (r.deletedAt !== undefined || r.status === "annule") continue;
         // « visio » est compté avec domicile : tout ce qui n'est pas agence.
         if (r.locationType === "agence") block.rdvBureau++;
         else block.rdvDomicile++;
@@ -471,7 +472,7 @@ export const stats = query({
     // RDV bureau pris pendant la promo sur un lead qui n'est pas rattaché à la promo.
     const promoRdvs = await ctx.db.query("rdv").withIndex("by_promotion", (q) => q.eq("promotionId", promotionId)).collect();
     const rdvBureauHorsPromo = promoRdvs.filter(
-      (r) => r.deletedAt === undefined && r.locationType === "agence" && !inPromo.has(r.leadId),
+      (r) => r.deletedAt === undefined && r.status !== "annule" && r.locationType === "agence" && !inPromo.has(r.leadId),
     ).length;
     return { nouveaux, anciens, rdvBureauHorsPromo };
   },

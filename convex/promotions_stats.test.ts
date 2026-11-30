@@ -21,6 +21,8 @@ describe("promotions.stats", () => {
       // Lead supprimé de la promo : ignoré (avec son RDV).
       const supprime = await ctx.db.insert("leads", { source: "ghl", status: "signe", promotionId: promoId, promotionSource: "tag", deletedAt: 5 });
       await ctx.db.insert("rdv", { leadId: supprime, locationType: "domicile", status: "planifie", promotionId: promoId });
+      // RDV annulé (ancien RDV jamais clôturé, archivé) : ignoré.
+      await ctx.db.insert("rdv", { leadId: n1, locationType: "domicile", status: "annule", promotionId: promoId });
       // RDV supprimé sur un lead compté : ignoré.
       await ctx.db.insert("rdv", { leadId: n1, locationType: "domicile", status: "planifie", promotionId: promoId, deletedAt: 5 });
       const hors = await ctx.db.insert("leads", { source: "ghl", status: "qualifie" });

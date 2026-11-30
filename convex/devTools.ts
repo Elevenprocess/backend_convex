@@ -633,8 +633,8 @@ export const restoreLeadIdentity = internalMutation({
  * requalification a DÉPLACÉ un vieux RDV jamais clôturé au lieu d'en créer un
  * nouveau (Alain MARIANNE, johny zamidio, Samuel LEBON). Le RDV gardait sa date
  * de création d'origine → la qualification comptait à cette vieille date.
- * Pour chacun : nouveau RDV daté de la requalification (même créneau, même
- * appointment GHL), ancien RDV annulé et remis à sa date d'origine.
+ * Pour chacun : le RDV actuel (même id, débrief, appointment GHL) est daté de la
+ * requalification ; l'ancien RDV est recréé à part, annulé, à sa date d'origine.
  * Aperçu par défaut ; `{"apply":true}` pour écrire.
  */
 export const repairRdvReutilisesPromo = internalMutation({
@@ -663,38 +663,42 @@ export const repairRdvReutilisesPromo = internalMutation({
           .withIndex("by_entity_at", (q) => q.eq("entityType", "rdv").eq("entityId", r._id))
           .collect();
         const firstLog = createdLog.find((a) => a.action === "rdv.created" && a.at < joinedAt);
+        const oldDue = r.debriefDueAt !== undefined && r.debriefDueAt < joinedAt ? r.debriefDueAt : undefined;
         const originalAt: number =
-          (firstLog?.details as { scheduledAt?: number } | undefined)?.scheduledAt ?? r.debriefDueAt ?? created;
+          (firstLog?.details as { scheduledAt?: number } | undefined)?.scheduledAt ?? oldDue ?? created;
+        const oldNotified = r.debriefNotifiedAt !== undefined && r.debriefNotifiedAt < joinedAt ? r.debriefNotifiedAt : undefined;
 
         const name = [lead.firstName, lead.lastName].filter(Boolean).join(" ");
         out.push({
-          leadId: lead._id, name, oldRdvId: r._id,
+          leadId: lead._id, name, rdvId: r._id,
           oldCreatedAt: new Date(created).toISOString(),
-          oldScheduledAtRestored: new Date(originalAt).toISOString(),
+          oldScheduledAt: new Date(originalAt).toISOString(),
           newCreatedAt: new Date(requalifiedAt).toISOString(),
           newScheduledAt: r.scheduledAt ? new Date(r.scheduledAt).toISOString() : null,
         });
         if (!args.apply) continue;
 
+        // Le RDV actuel garde son id (lien de débrief, appointment GHL) et prend
+        // la date de la requalification ; l'ancien RDV est recréé à part, annulé.
         await ctx.db.insert("rdv", {
           leadId: lead._id,
-          scheduledAt: r.scheduledAt,
-          locationType: r.locationType ?? "domicile",
-          status: r.status,
-          createdAt: requalifiedAt,
+          scheduledAt: originalAt,
+          locationType: "domicile",
+          status: "annule",
+          createdAt: created,
           ...(r.commercialId ? { commercialId: r.commercialId } : {}),
-          ...(r.notes !== undefined ? { notes: r.notes } : {}),
-          ...(r.promotionId ? { promotionId: r.promotionId } : {}),
-          ...(r.externalId ? { externalId: r.externalId } : {}),
-          ...(r.ghlEventId ? { ghlEventId: r.ghlEventId } : {}),
+          ...(oldNotified !== undefined ? { debriefNotifiedAt: oldNotified } : {}),
+          ...(oldDue !== undefined ? { debriefDueAt: oldDue } : {}),
         });
         await ctx.db.patch(r._id, {
-          status: "annule", scheduledAt: originalAt, externalId: undefined, ghlEventId: undefined,
+          createdAt: requalifiedAt,
+          ...(oldNotified !== undefined ? { debriefNotifiedAt: undefined } : {}),
+          ...(oldDue !== undefined ? { debriefDueAt: undefined } : {}),
         });
         await ctx.db.insert("activityLog", {
           at: Date.now(), actorName: "Système", domain: "admin", action: "rdv.repaired",
           entityType: "rdv", entityId: r._id, leadId: lead._id, subject: name,
-          summary: `RDV de ${name} séparé : l'ancien RDV (jamais clôturé) est annulé, la requalification du ${new Date(requalifiedAt).toLocaleDateString("fr-FR")} a son propre RDV`,
+          summary: `RDV de ${name} séparé : l'ancien RDV (jamais clôturé) est archivé en annulé, le RDV actuel est daté de la requalification du ${new Date(requalifiedAt).toLocaleDateString("fr-FR")}`,
         });
         await refreshLeadAgg(ctx, lead._id);
       }
