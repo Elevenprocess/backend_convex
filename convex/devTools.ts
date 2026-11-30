@@ -627,3 +627,78 @@ export const restoreLeadIdentity = internalMutation({
     return { before, statusBefore: lead.status };
   },
 });
+
+/**
+ * Réparation 30/11 : leads remis à « Nouveau » par une promo dont la
+ * requalification a DÉPLACÉ un vieux RDV jamais clôturé au lieu d'en créer un
+ * nouveau (Alain MARIANNE, johny zamidio, Samuel LEBON). Le RDV gardait sa date
+ * de création d'origine → la qualification comptait à cette vieille date.
+ * Pour chacun : nouveau RDV daté de la requalification (même créneau, même
+ * appointment GHL), ancien RDV annulé et remis à sa date d'origine.
+ * Aperçu par défaut ; `{"apply":true}` pour écrire.
+ */
+export const repairRdvReutilisesPromo = internalMutation({
+  args: { apply: v.optional(v.boolean()) },
+  handler: async (ctx, args) => {
+    const leads = (await ctx.db.query("leads").collect()).filter(
+      (l) => l.deletedAt === undefined && l.promotionStatusBefore !== undefined && l.promotionJoinedAt !== undefined,
+    );
+    const out: Array<Record<string, unknown>> = [];
+    for (const lead of leads) {
+      const joinedAt = lead.promotionJoinedAt!;
+      const rdvs = await ctx.db.query("rdv").withIndex("by_lead", (q) => q.eq("leadId", lead._id)).collect();
+      for (const r of rdvs) {
+        const created = r.createdAt ?? r._creationTime;
+        if (r.deletedAt !== undefined || !["planifie", "reporte"].includes(r.status)) continue;
+        if (created >= joinedAt || (r.scheduledAt ?? 0) <= joinedAt) continue;
+
+        const logs = await ctx.db
+          .query("activityLog")
+          .withIndex("by_lead_at", (q) => q.eq("leadId", lead._id).gte("at", joinedAt))
+          .collect();
+        const requalifiedAt =
+          logs.find((a) => a.action === "rdv.rescheduled" && a.entityId === r._id)?.at ?? lead.lastContactAt ?? Date.now();
+        const createdLog = await ctx.db
+          .query("activityLog")
+          .withIndex("by_entity_at", (q) => q.eq("entityType", "rdv").eq("entityId", r._id))
+          .collect();
+        const firstLog = createdLog.find((a) => a.action === "rdv.created" && a.at < joinedAt);
+        const originalAt: number =
+          (firstLog?.details as { scheduledAt?: number } | undefined)?.scheduledAt ?? r.debriefDueAt ?? created;
+
+        const name = [lead.firstName, lead.lastName].filter(Boolean).join(" ");
+        out.push({
+          leadId: lead._id, name, oldRdvId: r._id,
+          oldCreatedAt: new Date(created).toISOString(),
+          oldScheduledAtRestored: new Date(originalAt).toISOString(),
+          newCreatedAt: new Date(requalifiedAt).toISOString(),
+          newScheduledAt: r.scheduledAt ? new Date(r.scheduledAt).toISOString() : null,
+        });
+        if (!args.apply) continue;
+
+        await ctx.db.insert("rdv", {
+          leadId: lead._id,
+          scheduledAt: r.scheduledAt,
+          locationType: r.locationType ?? "domicile",
+          status: r.status,
+          createdAt: requalifiedAt,
+          ...(r.commercialId ? { commercialId: r.commercialId } : {}),
+          ...(r.notes !== undefined ? { notes: r.notes } : {}),
+          ...(r.promotionId ? { promotionId: r.promotionId } : {}),
+          ...(r.externalId ? { externalId: r.externalId } : {}),
+          ...(r.ghlEventId ? { ghlEventId: r.ghlEventId } : {}),
+        });
+        await ctx.db.patch(r._id, {
+          status: "annule", scheduledAt: originalAt, externalId: undefined, ghlEventId: undefined,
+        });
+        await ctx.db.insert("activityLog", {
+          at: Date.now(), actorName: "Système", domain: "admin", action: "rdv.repaired",
+          entityType: "rdv", entityId: r._id, leadId: lead._id, subject: name,
+          summary: `RDV de ${name} séparé : l'ancien RDV (jamais clôturé) est annulé, la requalification du ${new Date(requalifiedAt).toLocaleDateString("fr-FR")} a son propre RDV`,
+        });
+        await refreshLeadAgg(ctx, lead._id);
+      }
+    }
+    return { applied: args.apply === true, count: out.length, rows: out };
+  },
+});

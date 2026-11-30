@@ -150,23 +150,39 @@ export async function loadDetachedDebriefRdvRows(
  * re-prises (reports, 2e visite) sont l'agenda des commerciaux, pas une nouvelle
  * qualification. Les leads airtable_migration sont exclus — leurs RDV importés
  * portent une date de création = jour d'import.
+ * Exception : un lead remis à « Nouveau » par une promo (page blanche) repart de
+ * zéro. Son premier RDV pris APRÈS son entrée dans la promo est une nouvelle
+ * qualification, comptée en plus de la toute première (qui reste à sa date).
  * PUR : consomme les rdv/leads déjà chargés (plus de scan rdv ni de N+1 get).
  */
-function loadFirstRdvByLead(
+function loadQualifAtByLead(
   rdvDocs: Doc<"rdv">[],
-  sourceByLead: Map<string, string>,
-): Map<string, number> {
-  const map = new Map<string, number>();
+  leadDocs: Doc<"leads">[],
+): Map<string, number[]> {
+  const leadById = new Map(leadDocs.map((l) => [l._id as string, l]));
+  const first = new Map<string, number>();
+  const afterRestart = new Map<string, number>();
   for (const r of rdvDocs) {
     if (r.deletedAt !== undefined || !r.leadId) continue;
-    if (sourceByLead.get(r.leadId) === "airtable_migration") continue;
+    const lead = leadById.get(r.leadId);
+    if (lead?.source === "airtable_migration") continue;
     // Un RDV saisi après coup (correction, rattrapage de signature) ne peut pas
     // avoir été pris après avoir eu lieu : sa qualification est datée au plus
     // tard du jour du RDV. Sans ça, 22 ventes de 2025 recréées le 20/10/2026
     // ont compté comme 22 qualifications du jour.
     const t = Math.min(bizCreatedAt(r), r.scheduledAt ?? Infinity);
-    const current = map.get(r.leadId);
-    if (current === undefined || t < current) map.set(r.leadId, t);
+    const current = first.get(r.leadId);
+    if (current === undefined || t < current) first.set(r.leadId, t);
+    const restartAt = lead?.promotionStatusBefore !== undefined ? lead.promotionJoinedAt : undefined;
+    if (restartAt !== undefined && t >= restartAt) {
+      const cur = afterRestart.get(r.leadId);
+      if (cur === undefined || t < cur) afterRestart.set(r.leadId, t);
+    }
+  }
+  const map = new Map<string, number[]>();
+  for (const [leadId, t] of first) {
+    const again = afterRestart.get(leadId);
+    map.set(leadId, again !== undefined && again !== t ? [t, again] : [t]);
   }
   return map;
 }
@@ -243,7 +259,7 @@ async function loadActiveLeadRows(
 async function loadRdvContext(ctx: QueryCtx, range: RangeMs) {
   let rdvInRange: Doc<"rdv">[];
   let detached: RdvRow[];
-  let firstRdvByLead: Map<string, number>;
+  let qualifAtByLead: Map<string, number[]>;
   const setterByLead = new Map<string, string>();
   const isRangeRdv = (r: Doc<"rdv">) =>
     r.deletedAt === undefined && (isInRange(r.scheduledAt ?? null, range) || isInRange(bizCreatedAt(r), range));
@@ -270,17 +286,17 @@ async function loadRdvContext(ctx: QueryCtx, range: RangeMs) {
       Promise.all(leadIds.map((id) => ctx.db.query("rdv").withIndex("by_lead", (q) => q.eq("leadId", id)).collect())),
     ]);
     const leadDocs = leads.filter((l): l is Doc<"leads"> => l !== null);
-    firstRdvByLead = loadFirstRdvByLead(rdvByLead.flat(), buildSourceByLead(leadDocs));
+    qualifAtByLead = loadQualifAtByLead(rdvByLead.flat(), leadDocs);
     for (const l of leadDocs) if (l.setterId) setterByLead.set(l._id, l.setterId);
   } else {
     const [leadDocs, rdvDocs] = await Promise.all([ctx.db.query("leads").collect(), ctx.db.query("rdv").collect()]);
     const sourceByLead = buildSourceByLead(leadDocs);
     rdvInRange = rdvDocs.filter(isRangeRdv);
     detached = await loadDetachedDebriefRdvRows(ctx, range, undefined, sourceByLead);
-    firstRdvByLead = loadFirstRdvByLead(rdvDocs, sourceByLead);
+    qualifAtByLead = loadQualifAtByLead(rdvDocs, leadDocs);
     for (const l of leadDocs) if (l.setterId) setterByLead.set(l._id, l.setterId);
   }
-  return { rdvAll: [...rdvInRange.map(toRdvRow), ...detached], firstRdvByLead, setterByLead };
+  return { rdvAll: [...rdvInRange.map(toRdvRow), ...detached], qualifAtByLead, setterByLead };
 }
 
 /**
@@ -296,7 +312,7 @@ export async function loadSummaryData(ctx: QueryCtx, range: RangeMs) {
     .collect();
   const calls = callDocs.map(toCallRow);
   const calledLeadIds = new Set<string>(calls.map((c) => c.leadId as string).filter(Boolean));
-  const [leadRows, { rdvAll, firstRdvByLead, setterByLead }, userDocs] = await Promise.all([
+  const [leadRows, { rdvAll, qualifAtByLead, setterByLead }, userDocs] = await Promise.all([
     loadActiveLeadRows(ctx, range, calledLeadIds),
     loadRdvContext(ctx, range),
     ctx.db.query("users").collect(),
@@ -306,7 +322,7 @@ export async function loadSummaryData(ctx: QueryCtx, range: RangeMs) {
     .map((u) => ({ id: u._id, name: u.name ?? "", role: roleOf(u) }));
   const latestCallByLead = buildLatestCallByLead(calls);
   const qualifierByLead = buildQualifierByLead(calls);
-  return { calls, leadRows, rdvAll, userRows, latestCallByLead, qualifierByLead, firstRdvByLead, setterByLead };
+  return { calls, leadRows, rdvAll, userRows, latestCallByLead, qualifierByLead, qualifAtByLead, setterByLead };
 }
 
 export const summary = query({
@@ -357,7 +373,7 @@ export const summary = query({
       };
     }
 
-    const { calls, leadRows, rdvAll, userRows, latestCallByLead, qualifierByLead, firstRdvByLead, setterByLead } =
+    const { calls, leadRows, rdvAll, userRows, latestCallByLead, qualifierByLead, qualifAtByLead, setterByLead } =
       await loadSummaryData(ctx, range);
 
     if (role === "setter") {
@@ -376,7 +392,7 @@ export const summary = query({
           range,
           latestCallByLead,
           qualifierByLead,
-          firstRdvByLead,
+          qualifAtByLead,
         ),
       };
     }
@@ -388,7 +404,7 @@ export const summary = query({
     return {
       ...base,
       admin: isAdminView
-        ? buildAdminStats(leadRows, calls, rdvAll, userRows, range, latestCallByLead, firstRdvByLead, setterByLead)
+        ? buildAdminStats(leadRows, calls, rdvAll, userRows, range, latestCallByLead, qualifAtByLead, setterByLead)
         : null,
     };
   },
@@ -460,11 +476,11 @@ export const setterLiveDay = query({
     ]);
     const leads = leadDocs.filter((l): l is Doc<"leads"> => l !== null);
     const allRdv = rdvByLead.flat();
-    const firstRdvByLead = loadFirstRdvByLead(allRdv, buildSourceByLead(leads));
+    const qualifAtByLead = loadQualifAtByLead(allRdv, leads);
     const events = qualificationEvents(
       [...allRdv, ...liveRdv.filter((r) => !r.leadId)].filter((r) => r.deletedAt === undefined).map(toRdvRow),
       range,
-      firstRdvByLead,
+      qualifAtByLead,
     );
     const setterByLead = new Map<string, string>();
     for (const l of leads) if (l.setterId) setterByLead.set(l._id, l.setterId);
@@ -517,7 +533,7 @@ export const setterStats = query({
     const setterId = roleOf(user) === "setter" ? user._id : args.setterId;
     const range = buildRange(args.from, args.to, args.days ?? 30, args.now);
 
-    const { calls, leadRows, rdvAll, latestCallByLead, qualifierByLead, firstRdvByLead } =
+    const { calls, leadRows, rdvAll, latestCallByLead, qualifierByLead, qualifAtByLead } =
       await loadSummaryData(ctx, range);
     const setterLeadIds = new Set(
       calls.filter((c) => c.setterId === setterId && c.leadId).map((c) => c.leadId as string),
@@ -533,7 +549,7 @@ export const setterStats = query({
       range,
       latestCallByLead,
       qualifierByLead,
-      firstRdvByLead,
+      qualifAtByLead,
     );
   },
 });

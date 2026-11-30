@@ -17,7 +17,7 @@ test("qualificationDates : première prise seule, re-prise en plage ignorée si 
   expect(qualificationDates(rdvs, range).length).toBe(3);
   // Avec map globale : L1 a une première prise ANTÉRIEURE → ne compte pas ;
   // L2 absent de la map (import) → ne compte pas ; orphelin compte.
-  const map = new Map([["L1", before]]);
+  const map = new Map([["L1", [before]]]);
   expect(qualificationDates(rdvs, range, map).length).toBe(1);
 });
 
@@ -148,7 +148,7 @@ test("buildAdminStats : somme des qualifiés par setter = KPI Qualifiés (reste 
     { leadId: "L2", status: "planifie", createdAt: T, scheduledAt: T + 86400000 }, // pris dans GHL, sans appel
     { leadId: "L3", status: "planifie", createdAt: T, scheduledAt: T + 86400000 }, // lead hors période, propriétaire S1
   ] as any[];
-  const first = new Map([["L1", T], ["L2", T], ["L3", T]]);
+  const first = new Map([["L1", [T]], ["L2", [T]], ["L3", [T]]]);
   const s = buildAdminStats(leads, calls, rdvs, users, range, undefined, first, new Map([["L3", "S1"]]));
   expect(s.qualified).toBe(3);
   const by = Object.fromEntries(s.setters.map((r: any) => [r.id, r.qualified]));

@@ -150,6 +150,13 @@ export const leadForBooking = internalQuery({
   },
 });
 
+const STALE_OPEN_RDV_MS = 24 * 60 * 60 * 1000;
+
+/** RDV encore « ouvert » dont la date est passée depuis plus d'un jour. */
+export function isStaleOpenRdv(r: { scheduledAt?: number }, now: number): boolean {
+  return r.scheduledAt !== undefined && r.scheduledAt < now - STALE_OPEN_RDV_MS;
+}
+
 export const finalizeAppointment = internalMutation({
   args: {
     leadId: v.id("leads"),
@@ -170,11 +177,29 @@ export const finalizeAppointment = internalMutation({
       .query("rdv")
       .withIndex("by_lead", (q) => q.eq("leadId", args.leadId))
       .collect();
-    const open = existing.find(
+    const now = Date.now();
+    const openRows = existing.filter(
       (r) =>
         r.deletedAt === undefined &&
         (OPEN_RDV_STATUSES as readonly string[]).includes(r.status),
     );
+    // Un RDV « ouvert » passé depuis plus d'un jour n'a jamais été clôturé (ni
+    // honoré ni annulé) : ce n'est pas un re-book. Le déplacer garderait sa date
+    // de création d'origine et la qualification du jour compterait à cette
+    // vieille date (Alain MARIANNE, 30/11 : RDV du 21/07 re-planifié). On le
+    // clôture et on crée un nouveau RDV.
+    const stale = openRows.filter((r) => isStaleOpenRdv(r, now));
+    for (const r of stale) {
+      await ctx.db.patch(r._id, { status: "annule" });
+      await logActivity(ctx, {
+        fallbackSource: "GHL",
+        action: "rdv.cancelled", entityType: "rdv", entityId: r._id, leadId: args.leadId,
+        subject: leadLabel(lead),
+        summary: `ancien RDV de ${leadLabel(lead)}${r.scheduledAt ? ` du ${fmtDateTime(r.scheduledAt)}` : ""} jamais clôturé, annulé à la nouvelle prise de RDV`,
+        details: { scheduledAt: r.scheduledAt ?? null, reason: "rdv_ouvert_perime" },
+      });
+    }
+    const open = openRows.find((r) => !isStaleOpenRdv(r, now));
 
     let rdvId;
     if (open) {

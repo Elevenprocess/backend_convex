@@ -236,9 +236,9 @@ export function initialsFromName(name: string): string {
 export function qualificationDates(
   rdvs: RdvRow[],
   range: RangeMs,
-  firstRdvByLead?: Map<string, number>,
+  qualifAtByLead?: Map<string, number[]>,
 ): number[] {
-  return qualificationEvents(rdvs, range, firstRdvByLead).map((e) => e.at);
+  return qualificationEvents(rdvs, range, qualifAtByLead).map((e) => e.at);
 }
 
 /**
@@ -249,25 +249,29 @@ export function qualificationDates(
 export function qualificationEvents(
   rdvs: RdvRow[],
   range: RangeMs,
-  firstRdvByLead?: Map<string, number>,
+  qualifAtByLead?: Map<string, number[]>,
 ): { leadId: string | null; at: number }[] {
-  const firstByLead = new Map<string, number>();
+  // Dates de qualification par lead : la toute première prise de RDV, plus une
+  // éventuelle requalification après une remise à zéro de promo (cf. analytics).
+  const datesByLead = new Map<string, number[]>();
   for (const row of rdvs) {
     if (!row.leadId) continue;
-    if (firstRdvByLead) {
-      const known = firstRdvByLead.get(row.leadId);
-      if (known !== undefined) firstByLead.set(row.leadId, known);
+    if (qualifAtByLead) {
+      const known = qualifAtByLead.get(row.leadId);
+      if (known !== undefined) datesByLead.set(row.leadId, known);
       continue;
     }
     const at = Math.min(row.createdAt, row.scheduledAt ?? Infinity);
-    const current = firstByLead.get(row.leadId);
-    if (current === undefined || at < current) firstByLead.set(row.leadId, at);
+    const current = datesByLead.get(row.leadId)?.[0];
+    if (current === undefined || at < current) datesByLead.set(row.leadId, [at]);
   }
   const events: { leadId: string | null; at: number }[] = [];
-  for (const [leadId, firstAt] of firstByLead) if (isInRange(firstAt, range)) events.push({ leadId, at: firstAt });
+  for (const [leadId, dates] of datesByLead) {
+    for (const at of dates) if (isInRange(at, range)) events.push({ leadId, at });
+  }
   for (const row of rdvs) {
     if (row.leadId) continue;
-    // RDV saisi après coup : daté au plus tard du jour du RDV (cf. loadFirstRdvByLead).
+    // RDV saisi après coup : daté au plus tard du jour du RDV (cf. loadQualifAtByLead).
     const at = Math.min(row.createdAt, row.scheduledAt ?? Infinity);
     if (isInRange(at, range)) events.push({ leadId: null, at });
   }
@@ -280,7 +284,7 @@ export function buildDailyEvolution(
   rdvs: RdvRow[],
   range: RangeMs,
   latestCallByLead = buildLatestCallByLead(calls),
-  firstRdvByLead?: Map<string, number>,
+  qualifAtByLead?: Map<string, number[]>,
 ) {
   const points = new Map(
     dayKeys(range).map((day) => [
@@ -330,7 +334,7 @@ export function buildDailyEvolution(
   // Leads qualifiés par jour = leads dont la PREMIÈRE prise de RDV tombe ce
   // jour-là (événement daté, immuable). Surtout PAS le statut ACTUEL du lead :
   // un lead qualifié après coup regonflait les journées passées.
-  for (const date of qualificationDates(rdvs, range, firstRdvByLead)) {
+  for (const date of qualificationDates(rdvs, range, qualifAtByLead)) {
     const point = points.get(reunionDayKey(date));
     if (point) point.qualified += 1;
   }
@@ -418,7 +422,7 @@ export function buildSetterStats(
   range: RangeMs,
   latestCallByLead = buildLatestCallByLead(calls),
   qualifierByLead = buildQualifierByLead(calls),
-  firstRdvByLead?: Map<string, number>,
+  qualifAtByLead?: Map<string, number[]>,
 ) {
   const ownLeads = leadsRows.filter((l) => belongsToSetter(l, setterId, calls));
   const leadsById = new Map(leadsRows.map((l) => [l.id, l]));
@@ -501,7 +505,7 @@ export function buildSetterStats(
     resultSegments: resultSegments(resultCounts),
     dailyCalls: dailyLogicalCalls(scopedCalls, [], range, latestCallByLead),
     hourlyCalls: buildHourlyCalls(scopedCalls, range),
-    dailyEvolution: buildDailyEvolution(ownLeads, calls, rdvs, range, latestCallByLead, firstRdvByLead),
+    dailyEvolution: buildDailyEvolution(ownLeads, calls, rdvs, range, latestCallByLead, qualifAtByLead),
   };
 }
 
@@ -545,7 +549,7 @@ export function buildAdminStats(
   userRows: UserRow[],
   range: RangeMs,
   latestCallByLead = buildLatestCallByLead(calls),
-  firstRdvByLead?: Map<string, number>,
+  qualifAtByLead?: Map<string, number[]>,
   setterByLead?: Map<string, string>,
 ) {
   const scopedCalls = filterRange(calls, range, (c) => c.calledAt);
@@ -560,7 +564,7 @@ export function buildAdminStats(
   // setter, événement daté). Plus jamais le statut ACTUEL des leads : il incluait
   // rdv_pris/rdv_honore/signe (le pipeline des commerciaux) et regonflait les
   // périodes passées à chaque qualification tardive.
-  const qualificationList = qualificationEvents(rdvs, range, firstRdvByLead);
+  const qualificationList = qualificationEvents(rdvs, range, qualifAtByLead);
   const qualified = qualificationList.length;
   // RDV pris = leads ayant atteint le stage RDV. Plus de clamp ≤ qualified : les
   // deux KPI mesurent des choses différentes (qualifications de la période vs
@@ -592,7 +596,7 @@ export function buildAdminStats(
     signed: signed.length,
     resultSegments: resultSegments(resultCounts),
     hourlyCalls: buildHourlyCalls(scopedCalls, range),
-    dailyEvolution: buildDailyEvolution(leadsRows, calls, rdvs, range, latestCallByLead, firstRdvByLead),
+    dailyEvolution: buildDailyEvolution(leadsRows, calls, rdvs, range, latestCallByLead, qualifAtByLead),
     setters: buildSetterRows(scopedLeads, scopedCalls, userRows, {
       leadIds: qualificationList.map((e) => e.leadId),
       setterByLead,
